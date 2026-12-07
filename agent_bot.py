@@ -2,6 +2,11 @@ import os
 import sqlite3
 import logging
 import threading
+import smtplib
+import imaplib
+import email
+from email.header import decode_header
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
 from dotenv import load_dotenv
@@ -27,6 +32,11 @@ AGENT_NAME = os.getenv("AGENT_NAME", "Kirthik Personal AI")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 MORNING_BRIEFING_TIME = os.getenv("MORNING_BRIEFING_TIME", "08:30")
 PORT = int(os.getenv("PORT", "10000"))
+
+# Optional Gmail credentials (use a 16-character Google App Password)
+GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "").strip()
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+
 DB_PATH = "agent_memory.db"
 
 logging.basicConfig(
@@ -40,7 +50,7 @@ Primary language: Tamil (and Tanglish/English when requested).
 You handle ALL tasks proactively:
 1. Kirthik Manpower Agency: Staffing quotations, government tender letters, client emails, workforce planning.
 2. YouTube & AI Video Studio: High-CTR Shorts SEO packages (Global English & Tamil Mass formats), ElevenLabs phonetic voiceover scripts, thumbnail concepts.
-3. Daily Productivity: Task tracking, reminders, research, and structured document drafts.
+3. Daily Productivity: Task tracking, reminders, research, email summaries, and structured document drafts.
 Keep answers clear, structured, and immediately actionable for mobile reading."""
 
 
@@ -59,7 +69,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format, *args):
-        # Silence noisy health-check access logs
         return
 
 
@@ -96,7 +105,7 @@ def is_authorized(update: Update) -> bool:
 
 def ask_gemini(prompt: str) -> str:
     if not GEMINI_API_KEY:
-        return "GEMINI_API_KEY அமைக்கப்படவில்லை. Environment Variables / .env கோப்பில் உங்கள் API Key-ஐச் சேர்க்கவும்."
+        return "GEMINI_API_KEY அமைக்கப்படவில்லை. Render Environment Variables-இல் உங்கள் API Key-ஐச் சேர்க்கவும்."
     client = genai.Client(api_key=GEMINI_API_KEY)
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -109,14 +118,105 @@ def ask_gemini(prompt: str) -> str:
     return response.text or "பதில் உருவாக்க முடியவில்லை."
 
 
+def ask_gemini_voice(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY அமைக்கப்படவில்லை."
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+    instruction = (
+        "Listen carefully to this voice message (it may be in Tamil, Tanglish, or English). "
+        "First briefly show what you understood in 1 line, then directly fulfill the user's request clearly in Tamil."
+    )
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[instruction, audio_part],
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.5,
+        ),
+    )
+    return response.text or "குரல் மெசேஜை புரிந்துகொள்ள முடியவில்லை."
+
+
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    parts = decode_header(value)
+    decoded = []
+    for text, enc in parts:
+        if isinstance(text, bytes):
+            decoded.append(text.decode(enc or "utf-8", errors="replace"))
+        else:
+            decoded.append(text)
+    return "".join(decoded)
+
+
+def fetch_recent_emails(limit: int = 5) -> str:
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        return (
+            "Gmail இன்னும் இணைக்கப்படவில்லை.\n"
+            "Render Environment Variables-இல் GMAIL_ADDRESS மற்றும் GMAIL_APP_PASSWORD (16-எழுத்து Google App Password) சேர்க்கவும்."
+        )
+    try:
+        mail = imaplib.IMAP4_SSL("imap.gmail.com")
+        mail.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        mail.select("INBOX")
+        _, data = mail.search(None, "ALL")
+        ids = data[0].split()
+        latest_ids = ids[-limit:][::-1]
+        if not latest_ids:
+            mail.logout()
+            return "உங்கள் Gmail Inbox-இல் புதிய மின்னஞ்சல்கள் இல்லை."
+
+        raw_summaries = []
+        for msg_id in latest_ids:
+            _, msg_data = mail.fetch(msg_id, "(RFC822.HEADER)")
+            msg = email.message_from_bytes(msg_data[0][1])
+            sender = _decode_mime_header(msg.get("From", "Unknown"))
+            subject = _decode_mime_header(msg.get("Subject", "(No Subject)"))
+            date_str = msg.get("Date", "")
+            raw_summaries.append(f"- From: {sender} | Subject: {subject} | Date: {date_str}")
+        mail.logout()
+
+        prompt = (
+            "கீழே உள்ள சமீபத்திய 5 Gmail மின்னஞ்சல்களைத் தமிழில் சுருக்கமாகப் பட்டியலிட்டு, "
+            "எது முக்கியமானது எனக் குறிப்பிடு:\n\n" + "\n".join(raw_summaries)
+        )
+        return ask_gemini(prompt)
+    except Exception as exc:
+        logger.error("Gmail inbox fetch failed: %s", exc)
+        return f"Gmail படிப்பதில் பிழை: {exc}"
+
+
+def send_gmail(to_email: str, subject: str, body: str) -> str:
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        return "Gmail இணைக்கப்படவில்லை. Render-இல் GMAIL_ADDRESS மற்றும் GMAIL_APP_PASSWORD சேர்க்கவும்."
+    try:
+        msg = EmailMessage()
+        msg["From"] = GMAIL_ADDRESS
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        msg.set_content(body)
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+            smtp.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+            smtp.send_message(msg)
+        return f"மின்னஞ்சல் வெற்றிகரமாக அனுப்பப்பட்டது!\n• பெறுநர்: {to_email}\n• பொருள்: {subject}"
+    except Exception as exc:
+        logger.error("Gmail send failed: %s", exc)
+        return f"மின்னஞ்சல் அனுப்புவதில் பிழை: {exc}"
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
     msg = (
         f"வணக்கம்! நான் {AGENT_NAME} (24/7 Cloud Active).\n\n"
         "பயன்படுத்தக்கூடிய கட்டளைகள்:\n"
+        "🎤 குரல் மெசேஜ் (Voice Note) — தமிழில் பேசி அனுப்பினால் உடனே பதில்!\n"
         "/agency <தேவை> — Kirthik Manpower Agency கோட் / மின்னஞ்சல்\n"
         "/youtube <தலைப்பு> — YouTube Shorts SEO & Phonetic ஸ்கிரிப்ட்\n"
+        "/inbox — சமீபத்திய 5 Gmail சுருக்கம்\n"
+        "/sendemail to@mail.com | Subject | விவரம் — AI மின்னஞ்சல் அனுப்பு\n"
         "/addtask <பணி> — புதிய பணி சேர்\n"
         "/tasks — நிலுவைப் பணிகளைப் பார்\n"
         "/done <ID> — பணியை முடித்ததாகக் குறி\n\n"
@@ -151,6 +251,33 @@ async def youtube_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     reply = ask_gemini(prompt)
     await update.message.reply_text(reply[:4000])
+
+
+async def inbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    await update.message.reply_text("Gmail Inbox சரிபார்க்கப்படுகிறது...")
+    reply = fetch_recent_emails(limit=5)
+    await update.message.reply_text(reply[:4000])
+
+
+async def sendemail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    raw = " ".join(context.args).strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 3:
+        await update.message.reply_text(
+            "உதாரணம்:\n/sendemail client@example.com | Manpower Quotation | 10 security guards quotation follow-up"
+        )
+        return
+    to_email, subject, details = parts[0], parts[1], parts[2]
+    await update.message.reply_text("மின்னஞ்சல் தயாராகி அனுப்பப்படுகிறது...")
+    body = ask_gemini(
+        f"Write a clean, professional email body only (no Subject line) from Kirthik Manpower Agency, Salem about: {details}"
+    )
+    status = send_gmail(to_email, subject, body)
+    await update.message.reply_text(status[:4000])
 
 
 async def addtask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -207,6 +334,20 @@ async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"பணி #{task_id} கிடைக்கவில்லை.")
 
 
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    await update.message.reply_text("🎤 உங்கள் குரல் மெசேஜைக் கேட்கிறேன்...")
+    try:
+        voice_file = await update.message.voice.get_file()
+        audio_bytes = bytes(await voice_file.download_as_bytearray())
+        reply = ask_gemini_voice(audio_bytes, mime_type="audio/ogg")
+        await update.message.reply_text(reply[:4000])
+    except Exception as exc:
+        logger.error("Voice handling failed: %s", exc)
+        await update.message.reply_text(f"குரல் மெசேஜ் செயலாக்கத்தில் பிழை: {exc}")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
@@ -251,9 +392,12 @@ def main():
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("agency", agency_cmd))
     app.add_handler(CommandHandler("youtube", youtube_cmd))
+    app.add_handler(CommandHandler("inbox", inbox_cmd))
+    app.add_handler(CommandHandler("sendemail", sendemail_cmd))
     app.add_handler(CommandHandler("addtask", addtask_cmd))
     app.add_handler(CommandHandler("tasks", tasks_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     logger.info("%s is running 24/7...", AGENT_NAME)
     app.run_polling()
